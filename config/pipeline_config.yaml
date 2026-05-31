@@ -1,0 +1,78 @@
+pipeline:
+  name: agentic-data-pipeline
+  version: "1.0.0"
+  environment: dev  # dev | staging | prod
+
+# ── Source ────────────────────────────────────────────────────────────────────
+source:
+  type: csv          # csv | parquet | json | delta | jdbc
+  path: ./data/raw/
+  schema_enforcement: true
+
+# ── Delta Lake ────────────────────────────────────────────────────────────────
+delta:
+  base_path: ./data/delta/
+  tables:
+    raw:       raw_transactions
+    silver:    transactions_cleaned
+    gold:      transactions_aggregated
+  checkpoint_path: ./data/checkpoints/
+  merge_key: transaction_id   # Used for upsert (MERGE INTO)
+  optimize_after_write: true
+  vacuum_retain_hours: 168    # 7 days
+
+# ── Data Quality Gates ────────────────────────────────────────────────────────
+quality:
+  gates:
+    - name: null_check
+      columns: [transaction_id, amount, timestamp, customer_id]
+      max_null_pct: 0.0        # Zero tolerance on key columns
+
+    - name: amount_range
+      column: amount
+      min: 0.01
+      max: 1000000.00
+
+    - name: duplicate_check
+      key_columns: [transaction_id]
+      max_duplicate_pct: 0.0
+
+    - name: timestamp_freshness
+      column: timestamp
+      max_age_hours: 48        # Reject stale data
+
+    - name: row_count_threshold
+      min_rows: 1
+      max_rows: 10000000
+
+  on_failure: quarantine        # quarantine | fail | warn
+  quarantine_path: ./data/quarantine/
+
+# ── SLA Alerting ──────────────────────────────────────────────────────────────
+sla:
+  pipeline_max_duration_minutes: 30
+  alert_channels:
+    - type: log            # Always log
+    - type: email
+      recipients: [udveera.ca@gmail.com]
+    # - type: slack
+    #   webhook_url: ${SLACK_WEBHOOK_URL}
+
+# ── Spark ─────────────────────────────────────────────────────────────────────
+spark:
+  app_name: AgenticDataPipeline
+  master: local[*]            # local | yarn | spark://... | databricks
+  config:
+    spark.sql.extensions: io.delta.sql.DeltaSparkSessionExtension
+    spark.sql.catalog.spark_catalog: org.apache.spark.sql.delta.catalog.DeltaCatalog
+    spark.databricks.delta.retentionDurationCheck.enabled: "false"
+    spark.sql.adaptive.enabled: "true"
+    spark.sql.shuffle.partitions: "8"
+
+# ── Airflow DAG ───────────────────────────────────────────────────────────────
+airflow:
+  schedule: "0 6 * * *"     # 6AM UTC daily
+  retries: 2
+  retry_delay_minutes: 5
+  depends_on_past: false
+  catchup: false
